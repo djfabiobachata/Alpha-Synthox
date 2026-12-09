@@ -1,0 +1,174 @@
+name: Build & Release
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS
+            os: macos-14
+          - name: Windows
+            os: windows-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read version
+        id: version
+        shell: bash
+        run: echo "version=$(head -n1 VERSION | tr -d '[:space:]')" >> "$GITHUB_OUTPUT"
+
+      - name: Configure (macOS)
+        if: runner.os == 'macOS'
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release
+
+      - name: Configure (Windows)
+        if: runner.os == 'Windows'
+        run: cmake -B build -G "Visual Studio 17 2022" -A x64
+
+      - name: Build
+        run: cmake --build build --config Release --parallel 4
+
+      - name: Ad-hoc sign (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          ART="build/AlphaSynthox_artefacts/Release"
+          for b in "$ART/VST3/Alpha Synthox.vst3" "$ART/AU/Alpha Synthox.component" "$ART/Standalone/Alpha Synthox.app"; do
+            codesign --force --deep --sign - "$b"
+            codesign --verify --verbose "$b"
+          done
+          lipo -archs "$ART/VST3/Alpha Synthox.vst3/Contents/MacOS/Alpha Synthox"
+
+      - name: Validate with pluginval (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          curl -sSL -o pluginval.zip https://github.com/Tracktion/pluginval/releases/latest/download/pluginval_macOS.zip
+          unzip -q pluginval.zip
+          ./pluginval.app/Contents/MacOS/pluginval --strictness-level 7 --skip-gui-tests --timeout-ms 600000 \
+            --validate "build/AlphaSynthox_artefacts/Release/VST3/Alpha Synthox.vst3"
+
+      - name: Validate Audio Unit with auval (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          mkdir -p ~/Library/Audio/Plug-Ins/Components
+          cp -R "build/AlphaSynthox_artefacts/Release/AU/Alpha Synthox.component" ~/Library/Audio/Plug-Ins/Components/
+          killall -9 AudioComponentRegistrar || true
+          sleep 3
+          auval -a | grep -i "alsx" || true
+          auval -v aumu Asx1 Alsx
+
+      - name: Validate with pluginval (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Invoke-WebRequest https://github.com/Tracktion/pluginval/releases/latest/download/pluginval_Windows.zip -OutFile pluginval.zip
+          Expand-Archive pluginval.zip -DestinationPath pluginval
+          ./pluginval/pluginval.exe --strictness-level 7 --skip-gui-tests --timeout-ms 600000 --validate "build/AlphaSynthox_artefacts/Release/VST3/Alpha Synthox.vst3"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          ART="build/AlphaSynthox_artefacts/Release"
+          V="${{ steps.version.outputs.version }}"
+          mkdir -p dist zipstage
+          bash packaging/mac/build_pkg.sh "$ART" "$V" dist
+          ditto "$ART/VST3/Alpha Synthox.vst3" "zipstage/Alpha Synthox.vst3"
+          ditto "$ART/AU/Alpha Synthox.component" "zipstage/Alpha Synthox.component"
+          ditto "$ART/Standalone/Alpha Synthox.app" "zipstage/Alpha Synthox.app"
+          cp README.md LICENSE zipstage/
+          (cd zipstage && ditto -c -k --sequesterRsrc . "../dist/Alpha-Synthox-$V-macOS.zip")
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $V = "${{ steps.version.outputs.version }}"
+          $ART = "build/AlphaSynthox_artefacts/Release"
+          New-Item -ItemType Directory -Force -Path dist, zipstage | Out-Null
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress | Out-Null }
+          & $iscc "/DAppVersion=$V" "/DSourceDir=$((Resolve-Path $ART).Path)" "/DOutputDir=$((Resolve-Path dist).Path)" packaging/win/installer.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item -Recurse "$ART/VST3/Alpha Synthox.vst3" "zipstage/Alpha Synthox.vst3"
+          Copy-Item "$ART/Standalone/Alpha Synthox.exe" "zipstage/"
+          Copy-Item README.md, LICENSE zipstage/
+          Compress-Archive -Path zipstage/* -DestinationPath "dist/Alpha-Synthox-$V-Windows.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Alpha-Synthox-${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    needs: build
+    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Decide release tag
+        id: tag
+        shell: bash
+        run: |
+          V="$(head -n1 VERSION | tr -d '[:space:]')"
+          TAG="v$V"
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then TAG="${GITHUB_REF#refs/tags/}"; fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          # On main a release is only published once per version: bump VERSION to publish a new one
+          if [[ "$GITHUB_REF" == refs/heads/main ]] && git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null 2>&1; then
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            echo "Release $TAG already exists - nothing to publish."
+          else
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/download-artifact@v4
+        if: steps.tag.outputs.publish == 'true'
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create GitHub release
+        if: steps.tag.outputs.publish == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.tag.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: Alpha Synthox ${{ steps.tag.outputs.version }}
+          generate_release_notes: true
+          body: |
+            ## Downloads
+            | Platform | Installer | Manual install |
+            |---|---|---|
+            | **Windows** (64-bit) | `Alpha-Synthox-${{ steps.tag.outputs.version }}-Windows-Setup.exe` | `Alpha-Synthox-${{ steps.tag.outputs.version }}-Windows.zip` |
+            | **macOS** (Apple Silicon + Intel) | `Alpha-Synthox-${{ steps.tag.outputs.version }}-macOS.pkg` | `Alpha-Synthox-${{ steps.tag.outputs.version }}-macOS.zip` |
+
+            Formats: VST3, AU (macOS) and Standalone. See the README for installation notes.
+          files: dist/*
