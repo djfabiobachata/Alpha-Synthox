@@ -21,7 +21,8 @@ make_component () {
     local count
     count=$(/usr/libexec/PlistBuddy -c "Print" "$WORK/$id.plist" | grep -c "RootRelativeBundlePath" || true)
     for ((i = 0; i < count; i++)); do
-        /usr/libexec/PlistBuddy -c "Set :$i:BundleIsRelocatable false" "$WORK/$id.plist"
+        /usr/libexec/PlistBuddy -c "Delete :$i:BundleIsRelocatable" "$WORK/$id.plist" >/dev/null 2>&1 || true
+        /usr/libexec/PlistBuddy -c "Add :$i:BundleIsRelocatable bool false" "$WORK/$id.plist"
     done
 
     local args=(--root "$root" --component-plist "$WORK/$id.plist" --identifier "com.alphasynthox.pkg.$id"
