@@ -66,6 +66,11 @@ public:
     juce::AudioProcessorValueTreeState apvts;
     juce::MidiKeyboardState keyboardState;
 
+   #if ALPHA_TEST_BUILD
+    void debugPoisonDspState (float value) noexcept { engine.debugPoison (value); }
+    int getRecoveries() const noexcept { return recoveries; }
+   #endif
+
 private:
     struct Snapshot
     {
@@ -87,6 +92,7 @@ private:
 
     alpha::dsp::SynthEngine engine;
     alpha::dsp::EffectsChain effects;
+    int recoveries = 0;   // self-healing after a NaN / Inf (diagnostics, tests)
     alpha::dsp::ParamValues values {};
     juce::AudioBuffer<float> scratch;
     juce::MidiBuffer chunkMidi;

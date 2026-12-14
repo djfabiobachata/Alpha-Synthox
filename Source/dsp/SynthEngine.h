@@ -36,6 +36,18 @@ public:
 
     int getNumActiveVoices() const noexcept;
 
+   #if ALPHA_TEST_BUILD
+    /** Tests only: leave every voice's filter in the state a numerical accident would. */
+    void debugPoison (float value) noexcept
+    {
+        for (auto& v : voices)
+        {
+            v.svfL1.ic1 = v.svfR1.ic1 = value;
+            for (auto& o : v.osc) o.dcY = value;
+        }
+    }
+   #endif
+
 private:
     struct OscState
     {

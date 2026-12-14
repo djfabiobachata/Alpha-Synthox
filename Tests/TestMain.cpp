@@ -5,6 +5,7 @@
 #include "../Source/PluginProcessor.h"
 #include "../Source/PluginEditor.h"
 #include <chrono>
+#include <limits>
 
 using namespace alpha;
 using Clock = std::chrono::high_resolution_clock;
@@ -77,6 +78,70 @@ static RenderStats renderPattern (AlphaSynthoxProcessor& proc, bool poly, double
     return st;
 }
 
+// ---- recovery from NaN / Inf ---------------------------------------------------------------
+// A note every 250 ms for 4 s; at 2 s every voice is left with a NaN / Inf in its filter (what a
+// numerical accident would leave). Returns the peak of the last second, -1 if a non-finite value
+// came out. Before the fix the synth went silent (NaN) or stuck at full scale (Inf) for good.
+static float recoveryRun (float poison, bool doPoison, int block)
+{
+    const double sr = 48000.0;
+    AlphaSynthoxProcessor proc;
+    proc.setPlayConfigDetails (0, 2, sr, 512);
+    proc.prepareToPlay (sr, 512);
+    juce::AudioBuffer<float> buf (2, block);
+    juce::MidiBuffer midi;
+    const int total = (int) (sr * 4.0), quarter = (int) (sr * 0.25), poisonAt = (int) (sr * 2.0);
+    float peak = 0.0f;
+    bool finite = true, poisoned = false;
+    for (int pos = 0; pos < total; pos += block)
+    {
+        const int n = juce::jmin (block, total - pos);
+        buf.setSize (2, n, false, false, true);
+        midi.clear();
+        for (int i = 0; i < n; ++i)
+            if ((pos + i) % quarter == 0)
+            {
+                const int k = (pos + i) / quarter;
+                if (k > 0) midi.addEvent (juce::MidiMessage::noteOff (1, 48 + ((k - 1) % 2) * 7), i);
+                midi.addEvent (juce::MidiMessage::noteOn (1, 48 + (k % 2) * 7, (juce::uint8) 100), i);
+            }
+        if (doPoison && ! poisoned && pos + n > poisonAt)
+        {
+            proc.debugPoisonDspState (poison);
+            poisoned = true;
+        }
+        proc.processBlock (buf, midi);
+        for (int ch = 0; ch < 2; ++ch)
+            for (int i = 0; i < n; ++i)
+            {
+                const float v = buf.getSample (ch, i);
+                if (! std::isfinite (v)) finite = false;
+                else if (pos + i >= (int) (sr * 3.0)) peak = juce::jmax (peak, std::abs (v));
+            }
+    }
+    return finite ? peak : -1.0f;
+}
+
+static int runRecovery()
+{
+    int failures = 0;
+    std::printf ("== Recovery from NaN / Inf (the synth must not stay silent or stuck)\n");
+    for (int block : { 64, 512 })
+    {
+        const float clean = recoveryRun (0.0f, false, block);
+        for (float poison : { std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity() })
+        {
+            const float bad = recoveryRun (poison, true, block);
+            const double diffDb = 20.0 * std::log10 (juce::jmax (1.0e-9f, bad) / juce::jmax (1.0e-9f, clean));
+            const bool ok = bad > 0.0f && std::abs (diffDb) < 3.0;
+            if (! ok) ++failures;
+            std::printf ("  %s block %4d, %s in the voices: peak after %.3f (clean run %.3f)\n",
+                         ok ? "ok:  " : "FAIL:", block, std::isnan (poison) ? "NaN" : "Inf", bad, clean);
+        }
+    }
+    return failures;
+}
+
 static int runDsp()
 {
     const double sr = 48000.0;
@@ -137,6 +202,8 @@ static int runDsp()
     const int blocks = (int) (sr * 3.0 / 256);
     for (int i = 0; i < blocks; ++i) proc.processBlock (buf, midi);
     std::printf ("Stress (12 voices x 14 oscillators + all FX): %.2f%% CPU of one core\n", msSince (t0) / 3000.0 * 100.0);
+
+    failures += runRecovery();
 
     return failures == 0 ? 0 : 1;
 }

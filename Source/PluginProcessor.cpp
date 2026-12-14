@@ -1,4 +1,5 @@
 #include "PluginProcessor.h"
+#include "dsp/AlphaSafety.h"
 #include "PluginEditor.h"
 
 using namespace alpha;
@@ -114,7 +115,27 @@ void AlphaSynthoxProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce
                 chunkMidi.addEvent (meta.data, meta.numBytes, meta.samplePosition - start);
 
         engine.render (scratch, chunkMidi, values, timing);
+
+        // self-healing: a NaN / Inf in a voice (filter, string, DC blocker) stays there forever,
+        // and the soft clipper of the FX turns an Inf into a constant full-scale signal, so check
+        // the voices before the FX: on a fault, silence this chunk and reset the voices
+        if (! alpha_safety::isClean (scratch.getArrayOfReadPointers(), 2, n))
+        {
+            scratch.clear();
+            engine.reset();
+            effects.reset();
+            ++recoveries;
+        }
+
         effects.process (scratch, values, timing.bpm);
+
+        if (! alpha_safety::isClean (scratch.getArrayOfReadPointers(), 2, n))
+        {
+            scratch.clear();
+            engine.reset();
+            effects.reset();
+            ++recoveries;
+        }
         timing.ppq += (double) n / getSampleRate() * timing.bpm / 60.0;
 
         const float* L = scratch.getReadPointer (0);

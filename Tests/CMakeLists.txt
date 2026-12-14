@@ -20,7 +20,8 @@ target_compile_definitions(AlphaSynthoxTests PRIVATE
     JUCE_USE_XINPUT=0
     JUCE_MODAL_LOOPS_PERMITTED=0
     JucePlugin_VersionString="test"
-    JUCE_STANDALONE_APPLICATION=1)
+    JUCE_STANDALONE_APPLICATION=1
+    ALPHA_TEST_BUILD=1)
 
 target_link_libraries(AlphaSynthoxTests PRIVATE
     AlphaSynthoxData
